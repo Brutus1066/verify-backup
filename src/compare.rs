@@ -1,0 +1,272 @@
+//! Goes through two folders, or a folder and its record, and collects what
+//! differs.
+
+use crate::judge::{self, Class, Verdict, same_date};
+use crate::read::{self, Content, Side};
+use crate::record::Record;
+use crate::walk::{Stat, Tree};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Finding {
+    pub class: Class,
+    pub path: PathBuf,
+    /// What else is known, such as the reason or the other name.
+    pub detail: String,
+}
+
+#[derive(Debug, Default)]
+pub struct Outcome {
+    pub findings: Vec<Finding>,
+    /// Files whose content is the same. With `quick`, only size and date.
+    pub same: u64,
+    pub same_bytes: u64,
+    /// Links that are the same on both sides. What they lead to is not checked.
+    pub links: u64,
+}
+
+impl Outcome {
+    pub fn verdict(&self) -> Verdict {
+        let verdicts = self.findings.iter().map(|finding| finding.class.verdict());
+        verdicts.max().unwrap_or(Verdict::Matches)
+    }
+
+    fn add(&mut self, class: Class, path: &Path, detail: impl Into<String>) {
+        self.findings.push(Finding {
+            class,
+            path: path.into(),
+            detail: detail.into(),
+        });
+    }
+
+    fn add_same(&mut self, size: u64) {
+        self.same += 1;
+        self.same_bytes += size;
+    }
+
+    fn sorted(mut self) -> Self {
+        self.findings
+            .sort_by(|a, b| (a.class, &a.path).cmp(&(b.class, &b.path)));
+        self
+    }
+}
+
+/// Called before each file with the bytes done so far.
+pub type Progress<'a> = &'a mut dyn FnMut(u64);
+
+pub fn folders(original: &Tree, backup: &Tree, quick: bool, progress: Progress) -> Outcome {
+    let mut outcome = Outcome::default();
+    for (tree, side) in [(original, "original"), (backup, "backup")] {
+        for (path, why) in &tree.blocked {
+            outcome.add(Class::Unreadable, path, format!("{side}: {why}"));
+        }
+    }
+    links(&mut outcome, original, backup);
+
+    let pairs = pair(&original.files, &backup.files);
+    let mut done = 0;
+    for &(a, b) in &pairs.both {
+        progress(done);
+        let stats = (original.files[a], backup.files[b]);
+        done += stats.0.size;
+        two_files(&mut outcome, (original, a), (backup, b), stats, quick);
+    }
+
+    // Files that could be the new place of a missing one.
+    let mut spare: HashMap<u64, BTreeSet<&PathBuf>> = HashMap::new();
+    for &path in &pairs.right {
+        if !original.is_blocked(path) {
+            spare
+                .entry(backup.files[path].size)
+                .or_default()
+                .insert(path);
+        }
+    }
+    let newest = backup.newest();
+    for path in pairs.left {
+        progress(done);
+        let stat = original.files[path];
+        done += stat.size;
+        if backup.is_blocked(path) {
+            outcome.add(
+                Class::Unreadable,
+                path,
+                "backup: its folder or copy could not be read",
+            );
+        } else if backup.is_behind_link(path) {
+            outcome.add(Class::Missing, path, "the backup has only a link here");
+        } else if let Some(place) = find_moved(original, backup, path, &spare, quick) {
+            if let Some(places) = spare.get_mut(&stat.size) {
+                places.remove(&place);
+            }
+            outcome.add(
+                Class::Moved,
+                path,
+                format!("in the backup: {}", place.display()),
+            );
+        } else {
+            outcome.add(judge::absent(stat, newest), path, "");
+        }
+    }
+    for path in spare.into_values().flatten() {
+        outcome.add(Class::Extra, path, "");
+    }
+    outcome.sorted()
+}
+
+fn two_files(
+    outcome: &mut Outcome,
+    (original, a): (&Tree, &Path),
+    (backup, b): (&Tree, &Path),
+    stats: (Stat, Stat),
+    quick: bool,
+) {
+    let found = if quick {
+        let (a, b) = stats;
+        let looks_same = a.size == b.size && same_date(a.modified, b.modified);
+        let content = if looks_same {
+            Content::Same
+        } else {
+            Content::Differs(None)
+        };
+        Ok((content, a, b))
+    } else {
+        read::compare(&original.root.join(a), &backup.root.join(b))
+    };
+    match found {
+        Ok((Content::Same, stat, _)) => outcome.add_same(stat.size),
+        Ok((Content::OneFile, ..)) => outcome.add(Class::NoCopy, a, ""),
+        Ok((Content::Differs(at), a_stat, b_stat)) => {
+            let class = judge::differing(a_stat, b_stat);
+            let detail = match at {
+                Some(at) => format!("differs from byte {at}"),
+                _ if a_stat.size != b_stat.size => {
+                    format!("{} bytes, in the backup {}", a_stat.size, b_stat.size)
+                }
+                _ => String::new(),
+            };
+            outcome.add(class, a, detail);
+        }
+        Err((side, why)) => {
+            let side = match side {
+                Side::Original => "original",
+                Side::Copy => "backup",
+            };
+            outcome.add(Class::Unreadable, a, format!("{side}: {why}"));
+        }
+    }
+}
+
+fn links(outcome: &mut Outcome, original: &Tree, backup: &Tree) {
+    for (path, target) in &original.links {
+        if backup.links.get(path) == Some(target) {
+            outcome.links += 1;
+        } else if !backup.is_blocked(path) {
+            outcome.add(Class::Link, path, format!("leads to {}", target.display()));
+        }
+    }
+}
+
+/// The same content in a file of the same date that nothing else claims.
+fn find_moved<'a>(
+    original: &Tree,
+    backup: &Tree,
+    path: &Path,
+    spare: &HashMap<u64, BTreeSet<&'a PathBuf>>,
+    quick: bool,
+) -> Option<&'a PathBuf> {
+    let stat = original.files[path];
+    if stat.size == 0 {
+        return None;
+    }
+    let from = original.root.join(path);
+    let candidates = spare.get(&stat.size)?.iter().copied();
+    candidates
+        .filter(|place| same_date(stat.modified, backup.files[*place].modified))
+        // Enough for any real move, and no endless reading.
+        .take(8)
+        .find(|place| {
+            if quick {
+                return place.file_name() == path.file_name();
+            }
+            let found = read::compare(&from, &backup.root.join(place));
+            matches!(found, Ok((Content::Same, ..)))
+        })
+}
+
+pub fn with_record(tree: &Tree, record: &BTreeMap<PathBuf, Record>, progress: Progress) -> Outcome {
+    let mut outcome = Outcome::default();
+    for (path, why) in &tree.blocked {
+        outcome.add(Class::Unreadable, path, why.as_str());
+    }
+    let pairs = pair(record, &tree.files);
+    let mut done = 0;
+    for (recorded, path) in pairs.both {
+        progress(done);
+        done += tree.files[path].size;
+        let recorded = &record[recorded];
+        match read::hash(&tree.root.join(path)) {
+            Ok((hash, stat)) if hash == recorded.hash => outcome.add_same(stat.size),
+            Ok((_, stat)) => {
+                outcome.add(judge::since_record(recorded.stat, stat), path, "");
+            }
+            Err(e) => outcome.add(Class::Unreadable, path, e.to_string()),
+        }
+    }
+    for path in pairs.left {
+        // A blocked file is in the list already, one in a blocked folder is not.
+        if !tree.is_blocked(path) {
+            outcome.add(Class::Missing, path, "");
+        } else if !tree.blocked.contains_key(path) {
+            outcome.add(Class::Unreadable, path, "its folder could not be read");
+        }
+    }
+    for path in pairs.right {
+        outcome.add(Class::Extra, path, "");
+    }
+    outcome.sorted()
+}
+
+struct Pairs<'a> {
+    both: Vec<(&'a PathBuf, &'a PathBuf)>,
+    left: Vec<&'a PathBuf>,
+    right: Vec<&'a PathBuf>,
+}
+
+/// Matches names exactly, and then those left over that differ only in case,
+/// which some drives do not keep.
+fn pair<'a, A, B>(left: &'a BTreeMap<PathBuf, A>, right: &'a BTreeMap<PathBuf, B>) -> Pairs<'a> {
+    let mut pairs = Pairs {
+        both: Vec::new(),
+        left: Vec::new(),
+        right: right.keys().filter(|p| !left.contains_key(*p)).collect(),
+    };
+    for path in left.keys() {
+        match right.get_key_value(path) {
+            Some((other, _)) => pairs.both.push((path, other)),
+            None => pairs.left.push(path),
+        }
+    }
+    let by_lower = |paths: &[&'a PathBuf]| {
+        let mut map: HashMap<String, Vec<&'a PathBuf>> = HashMap::new();
+        for path in paths {
+            if let Some(text) = path.to_str() {
+                map.entry(text.to_lowercase()).or_default().push(path);
+            }
+        }
+        map
+    };
+    let others = by_lower(&pairs.right);
+    let mut matched = BTreeSet::new();
+    for (name, paths) in by_lower(&pairs.left) {
+        if let ([path], Some([other])) = (&paths[..], others.get(&name).map(Vec::as_slice)) {
+            pairs.both.push((path, other));
+            matched.insert(*path);
+            matched.insert(*other);
+        }
+    }
+    pairs.left.retain(|path| !matched.contains(path));
+    pairs.right.retain(|path| !matched.contains(path));
+    pairs
+}
