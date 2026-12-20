@@ -1,19 +1,22 @@
+use anstyle::{AnsiColor, Style};
 use clap::{Args, Parser, Subcommand};
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
+use verify_backup::archive::{self, Looked};
 use verify_backup::compare;
 use verify_backup::exclude::Excludes;
-use verify_backup::judge::Verdict;
+use verify_backup::judge::{Class, Verdict};
 use verify_backup::read;
 use verify_backup::record::{self, Record};
-use verify_backup::report::{Mode, Report, bytes, clean, files};
+use verify_backup::report::{Mode, Report, bytes, clean, day, files, wrap};
 use verify_backup::walk::{Tree, real, walk};
 
 /// Compare a folder with its backup by content, and see which differences mean
-/// the backup cannot be trusted. Never changes either folder.
+/// the backup cannot be trusted. The backup can be a folder, or a zip, tar or
+/// tar.gz file. Never changes anything.
 #[derive(Parser)]
 #[command(
     version,
@@ -23,6 +26,8 @@ use verify_backup::walk::{Tree, real, walk};
 
 Examples:
   verify-backup D:\\Photos G:\\Backup\\Photos
+  verify-backup /home/me/photos /backup/photos.tar.gz
+  verify-backup test /backup --newest
   verify-backup record G:\\Backup -o C:\\records\\backup.vb
   verify-backup check G:\\Backup C:\\records\\backup.vb"
 )]
@@ -38,7 +43,7 @@ struct Compare {
     /// The folder with the originals
     #[arg(required = true)]
     original: Option<PathBuf>,
-    /// The folder with their copies
+    /// The folder with their copies, or a .zip, .tar or .tar.gz of them
     #[arg(required = true)]
     backup: Option<PathBuf>,
     /// Compare only sizes and dates. Fast, but finds no damage
@@ -63,6 +68,18 @@ struct Options {
 
 #[derive(Subcommand)]
 enum Command {
+    /// See whether archives and database dumps are complete, without the originals
+    Test {
+        /// .zip, .tar, .tar.gz, .gz and .sql files, or folders with them
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Only the newest one in each folder
+        #[arg(long)]
+        newest: bool,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
     /// Save the hashes of a folder, to check it later without the originals
     Record {
         folder: PathBuf,
@@ -90,6 +107,11 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         None => run_compare(&cli.compare),
+        Some(Command::Test {
+            paths,
+            newest,
+            json,
+        }) => run_test(&paths, newest, json),
         Some(Command::Record {
             folder,
             output,
@@ -113,6 +135,12 @@ fn run_compare(args: &Compare) -> Result<ExitCode, String> {
         return Err("give the folder and its backup".into());
     };
     let excludes = Excludes::new(&args.options.exclude)?;
+    if backup.is_file() {
+        if args.quick {
+            return Err("--quick works with two folders; an archive has to be read".into());
+        }
+        return run_archive(original, backup, &excludes, &args.options);
+    }
     let (a, b) = (real(original)?, real(backup)?);
     if a == b {
         return Err("both are the same folder".into());
@@ -155,8 +183,219 @@ fn run_compare(args: &Compare) -> Result<ExitCode, String> {
         newest,
         skipped,
         excluded: a.excluded + b.excluded,
+        notes: Vec::new(),
     };
     Ok(show(&report, &args.options))
+}
+
+fn run_archive(
+    original: &Path,
+    backup: &Path,
+    excludes: &Excludes,
+    options: &Options,
+) -> Result<ExitCode, String> {
+    let tree = walk(real(original)?, excludes)?;
+    if tree.files.is_empty() && tree.blocked.is_empty() {
+        return Err(format!("{} has no files to compare", original.display()));
+    }
+    let mut status = Status::new();
+    let total = total(&tree);
+    // They are usually on two drives.
+    let (hashes, archive) = std::thread::scope(|scope| {
+        let other = scope.spawn(|| archive::read(backup, &mut |_| {}));
+        let hashes = compare::hash_all(&tree, &mut |done| status.progress(done, total));
+        status.say("Reading the archive...");
+        let archive = other
+            .join()
+            .unwrap_or_else(|_| Err("reading the archive failed".into()));
+        (hashes, archive)
+    });
+    status.clear();
+    let name = Path::new(backup.file_name().unwrap_or(backup.as_os_str()));
+    let contents = match archive?.looked {
+        Looked::Files(c) if c.broken.is_none() || !c.files.is_empty() => c,
+        // Nothing in it can be compared, and why is all there is to say.
+        Looked::Files(c) => return Ok(show(&unusable(backup, name, c.broken), options)),
+        Looked::Single {
+            broken: Some(why), ..
+        } => return Ok(show(&unusable(backup, name, Some(why)), options)),
+        Looked::Single { .. } => {
+            return Err(format!(
+                "{} holds a single file, not a folder; \"verify-backup test\" checks that it is complete",
+                backup.display()
+            ));
+        }
+    };
+    let folder = archive::matching_folder(&contents, tree.files.keys());
+    let (mut contents, outside) = archive::inside(contents, &folder);
+    let before = contents.files.len();
+    contents.files.retain(|path, _| !excludes.covers(path));
+    contents.blocked.retain(|path, _| !excludes.covers(path));
+    let left_out = (before - contents.files.len()) as u64;
+
+    let mut notes = Vec::new();
+    if !folder.as_os_str().is_empty() {
+        notes.push(format!(
+            "Compared with the folder {} in the archive.",
+            folder.display()
+        ));
+    }
+    if outside > 0 {
+        notes.push(format!("Elsewhere in the archive: {}.", files(outside)));
+    }
+    let report = Report {
+        outcome: compare::with_archive(&tree, &hashes, &contents, name),
+        mode: Mode::Folders,
+        subject: backup.display().to_string(),
+        newest: contents.newest(),
+        skipped: tree.skipped,
+        excluded: tree.excluded + left_out,
+        notes,
+    };
+    Ok(show(&report, options))
+}
+
+fn unusable(backup: &Path, name: &Path, why: Option<String>) -> Report {
+    Report {
+        outcome: compare::Outcome {
+            findings: vec![compare::Finding {
+                class: Class::Unfinished,
+                path: name.into(),
+                detail: why.unwrap_or_default(),
+            }],
+            ..compare::Outcome::default()
+        },
+        mode: Mode::Folders,
+        subject: backup.display().to_string(),
+        newest: None,
+        skipped: Vec::new(),
+        excluded: 0,
+        notes: Vec::new(),
+    }
+}
+
+/// The files to test: those named, and those in a folder that look like a backup.
+fn to_test(paths: &[PathBuf], newest: bool) -> Result<Vec<PathBuf>, String> {
+    let mut found = Vec::new();
+    for path in paths {
+        if !path.is_dir() {
+            found.push(path.clone());
+            continue;
+        }
+        let tree = walk(real(path)?, &Excludes::default())?;
+        if let Some((blocked, why)) = tree.blocked.iter().next() {
+            return Err(format!(
+                "cannot look at {}: {why}",
+                path.join(blocked).display()
+            ));
+        }
+        let mut here: Vec<_> = tree
+            .files
+            .iter()
+            .filter(|(p, _)| archive::is_candidate(p))
+            .collect();
+        if here.is_empty() {
+            return Err(format!("{} has no archives or dumps", path.display()));
+        }
+        if newest {
+            here.sort_by_key(|(_, stat)| std::cmp::Reverse(stat.modified));
+            here.truncate(1);
+        }
+        found.extend(here.into_iter().map(|(p, _)| path.join(p)));
+    }
+    Ok(found)
+}
+
+fn run_test(paths: &[PathBuf], newest: bool, as_json: bool) -> Result<ExitCode, String> {
+    let (mut broken, mut unknown) = (0, 0);
+    let mut results = Vec::new();
+    let mut out = anstream::stdout();
+    for path in to_test(paths, newest)? {
+        let mut status = Status::new();
+        let read = archive::read(&path, &mut |done| status.read(done));
+        status.clear();
+        let (label, color, lines) = match &read {
+            Err(why) => {
+                unknown += 1;
+                ("NOT CHECKED", AnsiColor::Yellow, vec![why.clone()])
+            }
+            Ok(a) => {
+                let problems = problems(&a.looked);
+                if problems.is_empty() {
+                    ("COMPLETE", AnsiColor::Green, vec![praise(a)])
+                } else {
+                    broken += 1;
+                    ("BROKEN", AnsiColor::Red, problems)
+                }
+            }
+        };
+        if as_json {
+            results.push(serde_json::json!({
+                "file": path.to_string_lossy(),
+                "result": label.to_lowercase().replace(' ', "_"),
+                "details": lines,
+            }));
+            continue;
+        }
+        let style = Style::new().bold().fg_color(Some(color.into()));
+        let shown = clean(&path.display().to_string());
+        let mut text = format!("{style}{label}{style:#}  {shown}\n");
+        for line in &lines {
+            wrap(&mut text, 4, line);
+        }
+        let _ = out.write_all(text.as_bytes());
+    }
+    if as_json {
+        let text = format!("{:#}\n", serde_json::Value::from(results));
+        let _ = out.write_all(text.as_bytes());
+    }
+    let _ = out.flush();
+    Ok(ExitCode::from(match (broken, unknown) {
+        (0, 0) => 0,
+        (0, _) => 2,
+        _ => 1,
+    }))
+}
+
+fn problems(looked: &Looked) -> Vec<String> {
+    const SHOWN: usize = 10;
+    let c = match looked {
+        Looked::Single { broken, .. } => return broken.iter().cloned().collect(),
+        Looked::Files(c) => c,
+    };
+    let mut all: Vec<String> = c.broken.iter().cloned().collect();
+    if all.is_empty() && c.files.is_empty() && c.blocked.is_empty() {
+        all.push("there are no files in it".into());
+    }
+    let inside = c.blocked.iter().chain(&c.unfinished);
+    let inside: Vec<String> = inside
+        .map(|(path, why)| format!("{}: {why}", path.display()))
+        .collect();
+    let more = inside.len().saturating_sub(SHOWN);
+    all.extend(inside.into_iter().take(SHOWN));
+    if more > 0 {
+        all.push(format!("and {more} more"));
+    }
+    all
+}
+
+fn praise(a: &archive::Archive) -> String {
+    let (what, newest) = match &a.looked {
+        Looked::Single { size, .. } => (bytes(*size), None),
+        Looked::Files(c) => (
+            format!("{} ({})", files(c.files.len() as u64), bytes(c.size())),
+            c.newest(),
+        ),
+    };
+    let newest = newest.map_or(String::new(), |n| {
+        format!(" Its newest file is from {}.", day(n))
+    });
+    let checksums = if a.has_checksums {
+        "and the checksums fit"
+    } else {
+        "but this format has no checksums, so changed content would not show"
+    };
+    format!("Read to the end: {what}, {checksums}.{newest}")
 }
 
 fn run_record(
@@ -247,6 +486,7 @@ fn run_check(folder: &Path, file: &Path, options: &Options) -> Result<ExitCode, 
         newest: tree.newest(),
         skipped: tree.skipped,
         excluded: tree.excluded,
+        notes: Vec::new(),
     };
     Ok(show(&report, options))
 }
@@ -295,6 +535,15 @@ impl Status {
         if self.last.is_none_or(is_due) {
             self.last = Some(Instant::now());
             self.say(&format!("Reading: {} of {}", bytes(done), bytes(total)));
+        }
+    }
+
+    /// For an archive, whose full size is only known at its end.
+    fn read(&mut self, done: u64) {
+        let is_due = |last: Instant| last.elapsed() > Duration::from_millis(200);
+        if self.last.is_none_or(is_due) {
+            self.last = Some(Instant::now());
+            self.say(&format!("Reading: {}", bytes(done)));
         }
     }
 

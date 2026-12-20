@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0
+
+- The backup can be a `.zip`, `.tar` or `.tar.gz` file. It is read without unpacking it, and the folder in it that belongs to the originals is found by itself.
+- `verify-backup test` says whether archives, gzip files and database dumps are complete, without the originals. It notices a tar that was cut between two files and a MySQL, MariaDB or PostgreSQL dump that stops halfway inside a complete gzip file. `--newest` checks only the newest one in a folder.
+- `--json` has `notes`. Comparing folders, records and the exit codes are unchanged.
+
 ## 0.1.0 - 2026-12-09
 
 First release.

@@ -1,6 +1,7 @@
 //! Goes through two folders, or a folder and its record, and collects what
 //! differs.
 
+use crate::archive::Contents;
 use crate::judge::{self, Class, Verdict, same_date};
 use crate::read::{self, Content, Side};
 use crate::record::Record;
@@ -223,6 +224,103 @@ pub fn with_record(tree: &Tree, record: &BTreeMap<PathBuf, Record>, progress: Pr
         }
     }
     for path in pairs.right {
+        outcome.add(Class::Extra, path, "");
+    }
+    outcome.sorted()
+}
+
+/// The hash of every original, or why it could not be read.
+pub type Hashes = BTreeMap<PathBuf, Result<(blake3::Hash, Stat), String>>;
+
+pub fn hash_all(tree: &Tree, progress: Progress) -> Hashes {
+    let mut done = 0;
+    let mut hashes = Hashes::new();
+    for (path, stat) in &tree.files {
+        progress(done);
+        done += stat.size;
+        let hash = read::hash(&tree.root.join(path)).map_err(|e| e.to_string());
+        hashes.insert(path.clone(), hash);
+    }
+    hashes
+}
+
+/// Compares a folder with the matching part of an archive. `name` is the archive's own.
+pub fn with_archive(original: &Tree, hashes: &Hashes, backup: &Contents, name: &Path) -> Outcome {
+    let mut outcome = Outcome::default();
+    if let Some(why) = &backup.broken {
+        outcome.add(Class::Unfinished, name, why.as_str());
+    }
+    for (path, why) in &original.blocked {
+        outcome.add(Class::Unreadable, path, format!("original: {why}"));
+    }
+    for (path, why) in &backup.blocked {
+        outcome.add(Class::Unreadable, path, format!("backup: {why}"));
+    }
+    for (path, target) in &original.links {
+        if backup.links.get(path) == Some(target) {
+            outcome.links += 1;
+        } else if !backup.blocked.contains_key(path) {
+            outcome.add(Class::Link, path, format!("leads to {}", target.display()));
+        }
+    }
+
+    let pairs = pair(&original.files, &backup.files);
+    for &(a, b) in &pairs.both {
+        let copy = &backup.files[b];
+        match hashes.get(a) {
+            Some(Ok((hash, stat))) if *hash == copy.hash => outcome.add_same(stat.size),
+            Some(Ok((_, stat))) => {
+                let detail = if stat.size == copy.stat.size {
+                    String::new()
+                } else {
+                    format!("{} bytes, in the backup {}", stat.size, copy.stat.size)
+                };
+                outcome.add(judge::differing(*stat, copy.stat), a, detail);
+            }
+            Some(Err(why)) => outcome.add(Class::Unreadable, a, format!("original: {why}")),
+            None => outcome.add(Class::Unreadable, a, "original: it was not read"),
+        }
+    }
+
+    let mut spare: HashMap<blake3::Hash, BTreeSet<&PathBuf>> = HashMap::new();
+    for &path in &pairs.right {
+        spare
+            .entry(backup.files[path].hash)
+            .or_default()
+            .insert(path);
+    }
+    let newest = backup.newest();
+    for path in pairs.left {
+        if backup.blocked.contains_key(path) {
+            continue; // in the list already
+        }
+        let (hash, stat) = match hashes.get(path) {
+            Some(Ok(found)) => *found,
+            Some(Err(why)) => {
+                outcome.add(Class::Unreadable, path, format!("original: {why}"));
+                continue;
+            }
+            None => continue,
+        };
+        let moved = spare
+            .get_mut(&hash)
+            .filter(|_| stat.size > 0)
+            .and_then(|places| {
+                let fits =
+                    |p: &&&PathBuf| same_date(stat.modified, backup.files[**p].stat.modified);
+                let place = places.iter().find(fits).copied()?;
+                places.take(place)
+            });
+        match moved {
+            Some(place) => outcome.add(
+                Class::Moved,
+                path,
+                format!("in the backup: {}", place.display()),
+            ),
+            None => outcome.add(judge::absent(stat, newest), path, ""),
+        }
+    }
+    for path in spare.into_values().flatten() {
         outcome.add(Class::Extra, path, "");
     }
     outcome.sorted()

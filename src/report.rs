@@ -27,6 +27,8 @@ pub struct Report {
     pub newest: Option<i64>,
     pub skipped: Vec<PathBuf>,
     pub excluded: u64,
+    /// More to know, in whole sentences.
+    pub notes: Vec<String>,
 }
 
 impl Report {
@@ -120,7 +122,7 @@ impl Report {
     }
 
     fn notes(&self, out: &mut String) {
-        let mut notes = Vec::new();
+        let mut notes = self.notes.clone();
         if self.outcome.links > 0 {
             notes.push(format!(
                 "Links that are the same: {}. The files they lead to were not checked.",
@@ -179,6 +181,7 @@ impl Report {
             "same_links": self.outcome.links,
             "newest": self.newest.map(day),
             "excluded": self.excluded,
+            "notes": self.notes,
             "skipped": self.skipped.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
             "findings": findings,
         })
@@ -280,7 +283,7 @@ pub fn bytes(count: u64) -> String {
 }
 
 /// `YYYY-MM-DD` in UTC, by Howard Hinnant's civil_from_days.
-fn day(milliseconds: i64) -> String {
+pub fn day(milliseconds: i64) -> String {
     let z = milliseconds.div_euclid(86_400_000) + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -293,7 +296,7 @@ fn day(milliseconds: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-fn wrap(out: &mut String, indent: usize, text: &str) {
+pub fn wrap(out: &mut String, indent: usize, text: &str) {
     let text = clean(text);
     let mut line = String::new();
     for word in text.split(' ') {
