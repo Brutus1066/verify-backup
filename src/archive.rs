@@ -357,6 +357,14 @@ impl Contents {
         self.files.insert(path, Record { stat, hash: s.hash });
     }
 
+    /// Whether nothing is known to be wrong, but some of it could not be looked at.
+    pub fn is_partly_unknown(&self) -> bool {
+        !self.blocked.is_empty()
+            && !self.has_damage
+            && self.broken.is_none()
+            && self.unfinished.is_empty()
+    }
+
     pub fn newest(&self) -> Option<i64> {
         self.files.values().map(|r| r.stat.modified).max()
     }
@@ -451,15 +459,15 @@ fn tar_entries<R: Read>(
             // The content is with the other name, which comes first.
             let target = entry.link_name()?.and_then(|t| plain(&t));
             match target.and_then(|t| c.files.get(&t).cloned()) {
-                Some(record) => c.files.insert(path, record).map(|_| ()),
-                None => c
-                    .blocked
-                    .insert(
-                        path,
-                        "the file it is linked to is not in the archive".into(),
-                    )
-                    .map(|_| ()),
-            };
+                Some(record) => {
+                    c.files.insert(path, record);
+                }
+                None => {
+                    c.has_damage = true;
+                    let why = "the file it is linked to is not in the archive";
+                    c.blocked.insert(path, why.into());
+                }
+            }
             continue;
         }
         if !kind.is_file() && !kind.is_contiguous() && !is_sparse {

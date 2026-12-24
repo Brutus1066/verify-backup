@@ -6,6 +6,7 @@
 
 - **`test --newest` could hide a broken backup.** It read only the newest file of the whole folder, so a good archive of the photos hid a database dump that was cut off. It now reads the newest of each backup, told apart by their names without the date.
 - **A fresh copy was compared with what was still in memory**, not with what is on the drive. Windows and Linux are now made to forget each file first. Unplugging the drive is no longer needed there.
+- `test` no longer calls an encrypted zip broken: it says `NOT CHECKED` and exits with 2.
 - Names with letters such as `ü` that macOS writes in its own way are no longer called missing.
 
 **New**
@@ -17,7 +18,7 @@
 - `--quiet` for nightly jobs, and `verify-backup demo` with made-up files.
 - Installers for Windows, Linux and macOS, and builds for macOS.
 
-Needs Rust 1.93 to build. Exit codes, records and the fields of `--json` are the same as in 0.2.0.
+Needs Rust 1.93 to build. The other exit codes, records and the fields of `--json` are the same as in 0.2.0.
 
 ## 0.2.0
 

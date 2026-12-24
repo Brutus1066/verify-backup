@@ -49,12 +49,12 @@ done
 7z a -bd -psecret secret.7z photos > /dev/null
 7z a -bd -psecret -mhe=on names.7z photos > /dev/null
 7z a -bd -psecret secret.zip photos > /dev/null
-for archive in secret.7z names.7z; do
-  code=0; "$vb" test "$archive" || code=$?
+for archive in secret.7z names.7z secret.zip; do
+  code=0; "$vb" test "$archive" > out.txt || code=$?
+  cat out.txt
   [ "$code" = 2 ]
+  grep -q "it is encrypted" out.txt
 done
-code=0; "$vb" test secret.zip || code=$?
-[ "$code" != 0 ]
 
 sudo systemctl start mysql postgresql
 export MYSQL_PWD=root

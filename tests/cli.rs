@@ -379,6 +379,9 @@ mod unix {
         let f = Folders::new();
         fs::rename(f.path("b/one.txt"), f.path("b/ONE.TXT")).unwrap();
         expect(f.compare(), 0, &[]);
+        if cfg!(target_os = "macos") {
+            return; // it refuses such names
+        }
         let odd = std::ffi::OsStr::from_bytes(b"caf\xe9");
         fs::write(f.path("a").join(odd), "x").unwrap();
         fs::write(f.path("b").join(odd), "x").unwrap();
@@ -473,7 +476,9 @@ fn old_files_that_came_later() {
     let known = fs::metadata(folders.path("a").join("scan.jpg"))
         .unwrap()
         .created()
-        .is_ok();
+        .is_ok()
+        // macOS moves this date back together with the other one
+        && !cfg!(target_os = "macos");
     assert_eq!(text.contains("it came into the folder on"), known, "{text}");
 }
 

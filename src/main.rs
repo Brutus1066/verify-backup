@@ -382,6 +382,9 @@ fn run_test(
                 let problems = problems(&a.looked);
                 if problems.is_empty() {
                     ("COMPLETE", AnsiColor::Green, vec![praise(a)])
+                } else if matches!(&a.looked, Looked::Files(c) if c.is_partly_unknown()) {
+                    unknown += 1;
+                    ("NOT CHECKED", AnsiColor::Yellow, problems)
                 } else {
                     broken += 1;
                     ("BROKEN", AnsiColor::Red, problems)

@@ -78,6 +78,9 @@ const ENCRYPTED: &str = "it is encrypted, so nothing in it can be checked";
 fn known(e: Error) -> Result<String, String> {
     match e {
         Error::PasswordRequired | Error::MaybeBadPassword(_) => Err(ENCRYPTED.into()),
+        Error::UnsupportedCompressionMethod(name) if name.starts_with("AES") => {
+            Err(ENCRYPTED.into())
+        }
         Error::UnsupportedCompressionMethod(name) => {
             Err(format!("verify-backup cannot read the 7z method {name}"))
         }
