@@ -197,8 +197,8 @@ fn describe(class: Class, mode: Mode) -> (&'static str, &'static str) {
         ),
         Class::Damaged => (
             "Damaged",
-            "Same size and date, other content. One of the two is damaged, and either could be: \
-             open both before you copy one over the other.",
+            "Same size and date, other content, so one of the two is damaged. Where it does not \
+             say which, open both before you copy one over the other.",
         ),
         Class::Unfinished if is_record => ("Unfinished", "Now empty, or without a real date."),
         Class::Unfinished => (

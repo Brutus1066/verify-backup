@@ -1,1 +1,7 @@
-* text=auto eol=lf
+*.7z binary
+*.zst binary
+*.xz binary
+*.bz2 binary
+*.gz binary
+*.zip binary
+*.sh text eol=lf

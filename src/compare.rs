@@ -2,12 +2,15 @@
 //! differs.
 
 use crate::archive::Contents;
+use crate::evidence;
 use crate::judge::{self, Class, Verdict, same_date};
 use crate::read::{self, Content, Side};
 use crate::record::Record;
+use crate::report::day;
 use crate::walk::{Stat, Tree};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Finding {
@@ -107,13 +110,37 @@ pub fn folders(original: &Tree, backup: &Tree, quick: bool, progress: Progress) 
                 format!("in the backup: {}", place.display()),
             );
         } else {
-            outcome.add(judge::absent(stat, newest), path, "");
+            absent(&mut outcome, original, path, stat, newest);
         }
     }
     for path in spare.into_values().flatten() {
         outcome.add(Class::Extra, path, "");
     }
     outcome.sorted()
+}
+
+fn absent(outcome: &mut Outcome, original: &Tree, path: &Path, stat: Stat, newest: Option<i64>) {
+    let class = judge::absent(stat, newest);
+    let came = if class == Class::Missing {
+        came_later(&original.root.join(path), newest)
+    } else {
+        None
+    };
+    outcome.add(class, path, came.unwrap_or_default());
+}
+
+/// Old files that were copied into the folder last week keep their old date. The drive also
+/// knows when they came. That is no proof, since nobody knows when the backup was made.
+fn came_later(path: &Path, newest: Option<i64>) -> Option<String> {
+    let came = std::fs::metadata(path).ok()?.created().ok()?;
+    let came = came.duration_since(std::time::UNIX_EPOCH).ok()?;
+    let came = i64::try_from(came.as_millis()).ok()?;
+    (came > newest? + 86_400_000).then(|| {
+        format!(
+            "it came into the folder on {}, after the newest file in the backup",
+            day(came)
+        )
+    })
 }
 
 fn two_files(
@@ -141,7 +168,16 @@ fn two_files(
         Ok((Content::Differs(at), a_stat, b_stat)) => {
             let class = judge::differing(a_stat, b_stat);
             let detail = match at {
-                Some(at) => format!("differs from byte {at}"),
+                Some(at) => {
+                    let mut text = format!("differs from byte {at}");
+                    if class == Class::Damaged
+                        && let Some(which) =
+                            evidence::which(&original.root.join(a), &backup.root.join(b), at)
+                    {
+                        text = format!("{text}; {which}");
+                    }
+                    text
+                }
                 _ if a_stat.size != b_stat.size => {
                     format!("{} bytes, in the backup {}", a_stat.size, b_stat.size)
                 }
@@ -245,7 +281,14 @@ pub fn hash_all(tree: &Tree, progress: Progress) -> Hashes {
 }
 
 /// Compares a folder with the matching part of an archive. `name` is the archive's own.
-pub fn with_archive(original: &Tree, hashes: &Hashes, backup: &Contents, name: &Path) -> Outcome {
+/// `has_checksums` says whether the archive would have shown damage in itself.
+pub fn with_archive(
+    original: &Tree,
+    hashes: &Hashes,
+    backup: &Contents,
+    name: &Path,
+    has_checksums: bool,
+) -> Outcome {
     let mut outcome = Outcome::default();
     if let Some(why) = &backup.broken {
         outcome.add(Class::Unfinished, name, why.as_str());
@@ -270,12 +313,19 @@ pub fn with_archive(original: &Tree, hashes: &Hashes, backup: &Contents, name: &
         match hashes.get(a) {
             Some(Ok((hash, stat))) if *hash == copy.hash => outcome.add_same(stat.size),
             Some(Ok((_, stat))) => {
-                let detail = if stat.size == copy.stat.size {
-                    String::new()
-                } else {
+                let class = judge::differing(*stat, copy.stat);
+                let detail = if stat.size != copy.stat.size {
                     format!("{} bytes, in the backup {}", stat.size, copy.stat.size)
+                } else if class != Class::Damaged {
+                    String::new()
+                } else if evidence::intact(&original.root.join(a)) == Some(false) {
+                    "the original is the damaged one: its own checksums do not fit".into()
+                } else if has_checksums {
+                    "the copy is still as it was packed, its checksum fits".into()
+                } else {
+                    String::new()
                 };
-                outcome.add(judge::differing(*stat, copy.stat), a, detail);
+                outcome.add(class, a, detail);
             }
             Some(Err(why)) => outcome.add(Class::Unreadable, a, format!("original: {why}")),
             None => outcome.add(Class::Unreadable, a, "original: it was not read"),
@@ -317,7 +367,7 @@ pub fn with_archive(original: &Tree, hashes: &Hashes, backup: &Contents, name: &
                 path,
                 format!("in the backup: {}", place.display()),
             ),
-            None => outcome.add(judge::absent(stat, newest), path, ""),
+            None => absent(&mut outcome, original, path, stat, newest),
         }
     }
     for path in spare.into_values().flatten() {
@@ -332,8 +382,8 @@ struct Pairs<'a> {
     right: Vec<&'a PathBuf>,
 }
 
-/// Matches names exactly, and then those left over that differ only in case,
-/// which some drives do not keep.
+/// Matches names exactly, and then those left over that differ only in case, which some drives
+/// do not keep, or in how letters such as `ü` are written, which macOS does its own way.
 fn pair<'a, A, B>(left: &'a BTreeMap<PathBuf, A>, right: &'a BTreeMap<PathBuf, B>) -> Pairs<'a> {
     let mut pairs = Pairs {
         both: Vec::new(),
@@ -350,7 +400,9 @@ fn pair<'a, A, B>(left: &'a BTreeMap<PathBuf, A>, right: &'a BTreeMap<PathBuf, B
         let mut map: HashMap<String, Vec<&'a PathBuf>> = HashMap::new();
         for path in paths {
             if let Some(text) = path.to_str() {
-                map.entry(text.to_lowercase()).or_default().push(path);
+                map.entry(text.nfc().collect::<String>().to_lowercase())
+                    .or_default()
+                    .push(path);
             }
         }
         map

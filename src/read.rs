@@ -70,8 +70,48 @@ pub fn hash(path: &Path) -> io::Result<(blake3::Hash, Stat)> {
     Ok((hasher.finalize(), stat))
 }
 
-fn open(path: &Path) -> io::Result<(File, Stat)> {
+/// Opens a file so that its content comes from the drive. The system keeps what was just
+/// written in memory, and reading that would say nothing about the drive.
+#[cfg(windows)]
+pub fn open_from_drive(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const NO_BUFFERING: u32 = 0x2000_0000;
+    // Opening it this way once makes Windows write out and forget what it holds of the file.
+    // Not possible everywhere, and then the file is read as usual.
+    drop(
+        File::options()
+            .read(true)
+            .custom_flags(NO_BUFFERING)
+            .open(path),
+    );
+    File::open(path)
+}
+
+#[cfg(target_os = "linux")]
+pub fn open_from_drive(path: &Path) -> io::Result<File> {
     let file = File::open(path)?;
+    let _ = rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed);
+    Ok(file)
+}
+
+/// macOS keeps what it has in memory, and only does not add to it.
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn open_from_drive(path: &Path) -> io::Result<File> {
+    File::open(path)
+}
+
+/// Linux only forgets what is already on the drive, so everything has to get there first.
+pub fn write_out(folder_or_file: &Path) {
+    #[cfg(target_os = "linux")]
+    if let Ok(file) = File::open(folder_or_file) {
+        let _ = rustix::fs::syncfs(&file);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = folder_or_file;
+}
+
+fn open(path: &Path) -> io::Result<(File, Stat)> {
+    let file = open_from_drive(path)?;
     let stat = Stat::of(&file.metadata()?)?;
     Ok((file, stat))
 }

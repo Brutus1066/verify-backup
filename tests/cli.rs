@@ -403,3 +403,129 @@ fn junctions_are_not_followed() {
         &["missing sub/deep/three.txt", "missing sub/two.txt"],
     );
 }
+
+/// The detail of the only finding.
+fn detail(folders: &Folders, args: &[&str]) -> String {
+    let output = folders.run(&[args, &["--json"]].concat());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["findings"].as_array().unwrap().len(), 1, "{value}");
+    value["findings"][0]["detail"].as_str().unwrap().into()
+}
+
+fn fixture(name: &str) -> Vec<u8> {
+    fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/files")
+            .join(name),
+    )
+    .unwrap()
+}
+
+#[test]
+fn says_which_one_is_damaged_when_that_shows() {
+    let folders = Folders::new();
+    let both = |a: &[u8], b: &[u8]| {
+        for (side, content) in [("a", a), ("b", b)] {
+            let path = folders.path(side).join("one.txt");
+            fs::write(&path, content).unwrap();
+            set_modified(&path, T);
+        }
+        let text = detail(&folders, &["a", "b"]);
+        assert!(text.starts_with("differs from byte "), "{text}");
+        text
+    };
+    let good = vec![7; 20_000];
+    let mut zeros = good.clone();
+    zeros[4096..8192].fill(0);
+    assert!(both(&good, &zeros).contains("the backup has only zeros"));
+    assert!(both(&zeros, &good).contains("the original has only zeros"));
+    // a changed byte in something without checksums could be on either side
+    let mut other = good.clone();
+    other[5000] = 8;
+    assert!(!both(&good, &other).contains(';'));
+
+    for name in ["bsdtar.zip", "bsdtar.7z", "bsdtar.tar.zst", "bsdtar.tar.gz"] {
+        let good = fixture(name);
+        let mut bad = good.clone();
+        let middle = bad.len() / 3;
+        bad[middle] ^= 1;
+        assert!(
+            both(&good, &bad).contains("the backup is the damaged one"),
+            "{name}"
+        );
+        assert!(
+            both(&bad, &good).contains("the original is the damaged one"),
+            "{name}"
+        );
+        // both are damaged, so neither speaks for the other
+        let mut worse = good.clone();
+        worse[middle + 1] ^= 1;
+        assert!(!both(&bad, &worse).contains("damaged one"), "{name}");
+    }
+}
+
+#[test]
+fn old_files_that_came_later() {
+    let folders = Folders::new();
+    folders.put("a", "scan.jpg", "x", T);
+    let text = detail(&folders, &["a", "b"]);
+    // not every drive knows when a file came
+    let known = fs::metadata(folders.path("a").join("scan.jpg"))
+        .unwrap()
+        .created()
+        .is_ok();
+    assert_eq!(text.contains("it came into the folder on"), known, "{text}");
+}
+
+#[test]
+fn letters_written_in_two_ways() {
+    let folders = Folders::new();
+    folders.put("a", "f\u{fc}r.txt", "x", T);
+    folders.put("b", "fu\u{308}r.txt", "x", T);
+    expect(folders.compare(), 0, &[]);
+}
+
+#[test]
+fn quiet_unless_there_are_problems() {
+    let folders = Folders::new();
+    let run = |args: &[&str]| {
+        let output = folders.run(args);
+        assert!(output.stderr.is_empty());
+        (output.status.code().unwrap(), output.stdout.is_empty())
+    };
+    assert_eq!(run(&["a", "b", "--quiet"]), (0, true));
+    folders.put("a", "new.txt", "new", T + 9 * DAY);
+    assert_eq!(run(&["a", "b", "--quiet"]), (3, true));
+    fs::remove_file(folders.path("b").join("one.txt")).unwrap();
+    assert_eq!(run(&["a", "b", "--quiet"]), (1, false));
+
+    fs::create_dir(folders.path("c")).unwrap();
+    fs::write(folders.path("c/x.zip"), fixture("bsdtar.zip")).unwrap();
+    assert_eq!(run(&["test", "c", "--quiet"]), (0, true));
+    fs::write(folders.path("c/y.zip"), "").unwrap();
+    assert_eq!(run(&["test", "c", "--quiet"]), (1, false));
+}
+
+#[test]
+fn the_demo_cleans_up() {
+    let folders = Folders::new();
+    let output = Command::new(env!("CARGO_BIN_EXE_verify-backup"))
+        .arg("demo")
+        .env("TMPDIR", folders.dir.path())
+        .env("TEMP", folders.dir.path())
+        .env("TMP", folders.dir.path())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success());
+    for word in [
+        "Damaged: 1",
+        "Unfinished: 1",
+        "Missing: 1",
+        "Changed since: 1",
+    ] {
+        assert!(text.contains(word), "{word}: {text}");
+    }
+    let left = fs::read_dir(folders.dir.path()).unwrap().count();
+    assert_eq!(left, 2, "only the two folders of this test");
+}

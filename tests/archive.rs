@@ -275,11 +275,11 @@ fn single_files_and_dumps() {
 #[test]
 fn what_cannot_be_looked_into_is_never_fine() {
     let p = Place::new();
-    p.put("b.7z", b"7z\xbc\xaf\x27\x1c and more");
-    let (code, result, details) = p.test("b.7z");
+    p.put("b.rar", b"Rar!\x1a\x07 and more");
+    let (code, result, details) = p.test("b.rar");
     assert_eq!((code, result.as_str()), (2, "not_checked"));
-    assert!(details.contains("7-Zip"));
-    assert_eq!(p.run(&["a", "b.7z"]).0, 2);
+    assert!(details.contains("RAR"));
+    assert_eq!(p.run(&["a", "b.rar"]).0, 2);
     p.put("notes.txt", b"just text");
     assert_eq!(p.test("notes.txt").0, 2);
     assert_eq!(p.test("not-there.zip").0, 2);
@@ -292,8 +292,9 @@ fn a_folder_of_backups_and_only_the_newest() {
     let p = Place::new();
     fs::create_dir(p.path("backups")).unwrap();
     for (name, age, good) in [
-        ("1.tar.gz", 2, false),
-        ("2.tar.gz", 1, true),
+        ("a-2026-12-21.tar.gz", 3, false),
+        ("a-2026-12-22.tar.gz", 2, true),
+        ("b-2026-12-20.tar.gz", 4, true),
         ("notes.txt", 0, true),
     ] {
         let whole = gz(&tar(&FILES, T));
@@ -305,9 +306,18 @@ fn a_folder_of_backups_and_only_the_newest() {
             .unwrap();
     }
     let (code, value, _) = p.run(&["test", "backups"]);
-    assert_eq!((code, value.as_array().unwrap().len()), (1, 2));
+    assert_eq!((code, value.as_array().unwrap().len()), (1, 3));
     let (code, value, _) = p.run(&["test", "backups", "--newest"]);
-    assert_eq!((code, value.as_array().unwrap().len()), (0, 1));
+    assert_eq!((code, value.as_array().unwrap().len()), (0, 2));
+    // the newest file of all is good, and must not hide a bad one of another kind
+    fs::write(p.path("backups/b-2026-12-20.tar.gz"), b"\x1f\x8b").unwrap();
+    let old = fs::File::options()
+        .write(true)
+        .open(p.path("backups/b-2026-12-20.tar.gz"))
+        .unwrap();
+    old.set_modified(UNIX_EPOCH + Duration::from_secs(T - 9000))
+        .unwrap();
+    assert_eq!(p.run(&["test", "backups", "--newest"]).0, 1);
     // a folder without backups is no success
     assert_eq!(p.run(&["test", "a"]).0, 2);
 }

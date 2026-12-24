@@ -7,16 +7,18 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use verify_backup::archive::{self, Looked};
 use verify_backup::compare;
+use verify_backup::demo::Demo;
 use verify_backup::exclude::Excludes;
 use verify_backup::judge::{Class, Verdict};
 use verify_backup::read;
 use verify_backup::record::{self, Record};
 use verify_backup::report::{Mode, Report, bytes, clean, day, files, wrap};
+use verify_backup::series::series;
 use verify_backup::walk::{Tree, real, walk};
 
 /// Compare a folder with its backup by content, and see which differences mean
-/// the backup cannot be trusted. The backup can be a folder, or a zip, tar or
-/// tar.gz file. Never changes anything.
+/// the backup cannot be trusted. The backup can be a folder or an archive: zip,
+/// 7z, tar, tar.gz, tar.zst, tar.xz or tar.bz2. Never changes anything.
 #[derive(Parser)]
 #[command(
     version,
@@ -29,7 +31,8 @@ Examples:
   verify-backup /home/me/photos /backup/photos.tar.gz
   verify-backup test /backup --newest
   verify-backup record G:\\Backup -o C:\\records\\backup.vb
-  verify-backup check G:\\Backup C:\\records\\backup.vb"
+  verify-backup check G:\\Backup C:\\records\\backup.vb
+  verify-backup demo                        made-up files, to see the answers"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -43,7 +46,7 @@ struct Compare {
     /// The folder with the originals
     #[arg(required = true)]
     original: Option<PathBuf>,
-    /// The folder with their copies, or a .zip, .tar or .tar.gz of them
+    /// The folder with their copies, or an archive of them
     #[arg(required = true)]
     backup: Option<PathBuf>,
     /// Compare only sizes and dates. Fast, but finds no damage
@@ -64,21 +67,27 @@ struct Options {
     /// Machine-readable output
     #[arg(long)]
     json: bool,
+    /// Say nothing unless there are problems, for a nightly job
+    #[arg(short, long, conflicts_with = "json")]
+    quiet: bool,
 }
 
 #[derive(Subcommand)]
 enum Command {
     /// See whether archives and database dumps are complete, without the originals
     Test {
-        /// .zip, .tar, .tar.gz, .gz and .sql files, or folders with them
+        /// Archives, compressed files and .sql files, or folders with them
         #[arg(required = true)]
         paths: Vec<PathBuf>,
-        /// Only the newest one in each folder
+        /// Only the newest of those whose names differ just in the date
         #[arg(long)]
         newest: bool,
         /// Machine-readable output
         #[arg(long)]
         json: bool,
+        /// Say nothing about those that are complete, for a nightly job
+        #[arg(short, long, conflicts_with = "json")]
+        quiet: bool,
     },
     /// Save the hashes of a folder, to check it later without the originals
     Record {
@@ -93,6 +102,8 @@ enum Command {
         #[arg(long, value_name = "PATTERN")]
         exclude: Vec<String>,
     },
+    /// Compare a made-up folder with its backup, to see what the answers look like
+    Demo,
     /// See whether a folder is still what was recorded
     Check {
         folder: PathBuf,
@@ -111,7 +122,9 @@ fn main() -> ExitCode {
             paths,
             newest,
             json,
-        }) => run_test(&paths, newest, json),
+            quiet,
+        }) => run_test(&paths, newest, json, quiet),
+        Some(Command::Demo) => run_demo(),
         Some(Command::Record {
             folder,
             output,
@@ -128,6 +141,22 @@ fn main() -> ExitCode {
         let _ = writeln!(anstream::stderr(), "error: {}", clean(&error));
         ExitCode::from(2)
     })
+}
+
+fn run_demo() -> Result<ExitCode, String> {
+    let demo = Demo::new().map_err(|e| format!("cannot make the files for the demo: {e}"))?;
+    let _ = run_compare(&Compare {
+        original: Some(demo.original()),
+        backup: Some(demo.backup()),
+        quick: false,
+        options: Options {
+            exclude: Vec::new(),
+            all: false,
+            json: false,
+            quiet: false,
+        },
+    })?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn run_compare(args: &Compare) -> Result<ExitCode, String> {
@@ -165,6 +194,11 @@ fn run_compare(args: &Compare) -> Result<ExitCode, String> {
     if a.files.is_empty() && a.blocked.is_empty() {
         return Err(format!("{} has no files to compare", original.display()));
     }
+    if !args.quick {
+        status.say("Waiting until everything is on the drives...");
+        read::write_out(&a.root);
+        read::write_out(&b.root);
+    }
     let total = total(&a);
     let outcome = compare::folders(&a, &b, args.quick, &mut |done| status.progress(done, total));
     status.clear();
@@ -183,7 +217,11 @@ fn run_compare(args: &Compare) -> Result<ExitCode, String> {
         newest,
         skipped,
         excluded: a.excluded + b.excluded,
-        notes: Vec::new(),
+        notes: if b.files.is_empty() && b.blocked.is_empty() {
+            vec!["There are no files in the backup folder. Is the drive connected?".into()]
+        } else {
+            Vec::new()
+        },
     };
     Ok(show(&report, &args.options))
 }
@@ -200,6 +238,8 @@ fn run_archive(
     }
     let mut status = Status::new();
     let total = total(&tree);
+    read::write_out(&tree.root);
+    read::write_out(backup);
     // They are usually on two drives.
     let (hashes, archive) = std::thread::scope(|scope| {
         let other = scope.spawn(|| archive::read(backup, &mut |_| {}));
@@ -212,7 +252,9 @@ fn run_archive(
     });
     status.clear();
     let name = Path::new(backup.file_name().unwrap_or(backup.as_os_str()));
-    let contents = match archive?.looked {
+    let archive = archive?;
+    let has_checksums = archive.has_checksums;
+    let contents = match archive.looked {
         Looked::Files(c) if c.broken.is_none() || !c.files.is_empty() => c,
         // Nothing in it can be compared, and why is all there is to say.
         Looked::Files(c) => return Ok(show(&unusable(backup, name, c.broken), options)),
@@ -244,7 +286,7 @@ fn run_archive(
         notes.push(format!("Elsewhere in the archive: {}.", files(outside)));
     }
     let report = Report {
-        outcome: compare::with_archive(&tree, &hashes, &contents, name),
+        outcome: compare::with_archive(&tree, &hashes, &contents, name, has_checksums),
         mode: Mode::Folders,
         subject: backup.display().to_string(),
         newest: contents.newest(),
@@ -274,9 +316,11 @@ fn unusable(backup: &Path, name: &Path, why: Option<String>) -> Report {
     }
 }
 
-/// The files to test: those named, and those in a folder that look like a backup.
-fn to_test(paths: &[PathBuf], newest: bool) -> Result<Vec<PathBuf>, String> {
+/// The files to test: those named, and those in a folder that look like a backup. Also how many
+/// were left out for a newer one.
+fn to_test(paths: &[PathBuf], newest: bool) -> Result<(Vec<PathBuf>, usize), String> {
     let mut found = Vec::new();
+    let mut older = 0;
     for path in paths {
         if !path.is_dir() {
             found.push(path.clone());
@@ -298,19 +342,34 @@ fn to_test(paths: &[PathBuf], newest: bool) -> Result<Vec<PathBuf>, String> {
             return Err(format!("{} has no archives or dumps", path.display()));
         }
         if newest {
-            here.sort_by_key(|(_, stat)| std::cmp::Reverse(stat.modified));
-            here.truncate(1);
+            // Not just the newest of all: a good archive of the photos would hide a bad dump.
+            let mut newest = BTreeMap::new();
+            for (path, stat) in &here {
+                let one = newest.entry(series(path)).or_insert((*path, *stat));
+                if (stat.modified, *path) > (one.1.modified, one.0) {
+                    *one = (*path, *stat);
+                }
+            }
+            older += here.len() - newest.len();
+            here.retain(|(path, _)| newest.values().any(|(p, _)| p == path));
         }
         found.extend(here.into_iter().map(|(p, _)| path.join(p)));
     }
-    Ok(found)
+    Ok((found, older))
 }
 
-fn run_test(paths: &[PathBuf], newest: bool, as_json: bool) -> Result<ExitCode, String> {
+fn run_test(
+    paths: &[PathBuf],
+    newest: bool,
+    as_json: bool,
+    quiet: bool,
+) -> Result<ExitCode, String> {
     let (mut broken, mut unknown) = (0, 0);
     let mut results = Vec::new();
     let mut out = anstream::stdout();
-    for path in to_test(paths, newest)? {
+    let (to_test, older) = to_test(paths, newest)?;
+    for path in to_test {
+        read::write_out(&path);
         let mut status = Status::new();
         let read = archive::read(&path, &mut |done| status.read(done));
         status.clear();
@@ -337,6 +396,9 @@ fn run_test(paths: &[PathBuf], newest: bool, as_json: bool) -> Result<ExitCode, 
             }));
             continue;
         }
+        if quiet && label == "COMPLETE" {
+            continue;
+        }
         let style = Style::new().bold().fg_color(Some(color.into()));
         let shown = clean(&path.display().to_string());
         let mut text = format!("{style}{label}{style:#}  {shown}\n");
@@ -348,6 +410,12 @@ fn run_test(paths: &[PathBuf], newest: bool, as_json: bool) -> Result<ExitCode, 
     if as_json {
         let text = format!("{:#}\n", serde_json::Value::from(results));
         let _ = out.write_all(text.as_bytes());
+    } else if older > 0 && !quiet {
+        let _ = writeln!(
+            out,
+            "Not tested, because there is a newer one: {}",
+            files(older as u64)
+        );
     }
     let _ = out.flush();
     Ok(ExitCode::from(match (broken, unknown) {
@@ -409,6 +477,7 @@ fn run_record(
     record::check_place(output, &root, force)?;
     let tree = walk(root, &excludes)?;
     let mut status = Status::new();
+    read::write_out(&tree.root);
     let total = total(&tree);
     let mut done = 0;
     let mut failed: Vec<(&Path, String)> = tree
@@ -476,6 +545,7 @@ fn run_check(folder: &Path, file: &Path, options: &Options) -> Result<ExitCode, 
     }
     let tree = walk(real(folder)?, &excludes)?;
     let mut status = Status::new();
+    read::write_out(&tree.root);
     let total = total(&tree);
     let outcome = compare::with_record(&tree, &records, &mut |done| status.progress(done, total));
     status.clear();
@@ -496,7 +566,9 @@ fn total(tree: &Tree) -> u64 {
 }
 
 fn show(report: &Report, options: &Options) -> ExitCode {
-    let text = if options.json {
+    let text = if options.quiet && report.outcome.verdict() != Verdict::Problems {
+        String::new()
+    } else if options.json {
         format!("{:#}\n", report.json())
     } else {
         report.text(options.all)

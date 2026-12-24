@@ -1,10 +1,10 @@
 [package]
 name = "verify-backup"
-version = "0.2.0"
+version = "1.0.0"
 authors = ["LAZYFROG"]
 edition = "2024"
-rust-version = "1.89"
-description = "Can you trust this backup? Compares a folder with its copy, zip or tar.gz by content, and tells normal differences from damage. Tests archives and database dumps for completeness."
+rust-version = "1.93"
+description = "Can you trust this backup? Compares a folder with its copy or archive (zip, 7z, tar.gz, tar.zst) by content, and tells normal differences from damage. Tests archives and database dumps for completeness."
 repository = "https://github.com/Brutus1066/verify-backup"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
@@ -16,14 +16,22 @@ include = ["src/", "tests/", "README.md", "CHANGELOG.md", "LICENSE-*"]
 anstream = "1.0.1"
 anstyle = "1.0.15"
 blake3 = "1.8.9"
+bzip2 = "0.6.1"
 clap = { version = "4.6.10", features = ["derive"] }
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 jiff = "1.1.1"
+lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", "optimization", "xz"] }
+ruzstd = "0.9.1"
 same-file = "1.0.6"
+sevenz-rust2 = { version = "0.30.0", default-features = false, features = ["bzip2", "deflate", "ppmd"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tar = { version = "0.4.47", default-features = false }
-zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "9.10.0", default-features = false, features = ["bzip2", "deflate-flate2", "deflate64", "lzma", "xz"] }
+unicode-normalization = "0.1.26"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.7", features = ["fs"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

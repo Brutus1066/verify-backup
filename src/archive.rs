@@ -1,12 +1,16 @@
 //! Looks into archives without unpacking them: every file in them is read to its end and
 //! hashed, and nothing is written. Also says whether the archive itself is complete.
 
+use crate::read;
 use crate::record::Record;
+use crate::sevenz;
 use crate::walk::Stat;
+use crate::zstd::Zstd;
+use bzip2::read::MultiBzDecoder;
 use flate2::read::MultiGzDecoder;
 use jiff::{civil::DateTime, tz::TimeZone};
+use lzma_rust2::XzReader;
 use std::collections::{BTreeMap, HashMap};
-use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
@@ -20,6 +24,8 @@ pub struct Contents {
     pub links: BTreeMap<PathBuf, PathBuf>,
     /// Files in it that could not be read, and why.
     pub blocked: BTreeMap<PathBuf, String>,
+    /// Whether one of those is damaged, and not only encrypted or of an unknown kind.
+    pub has_damage: bool,
     /// Database dumps in it that stop before their end.
     pub unfinished: BTreeMap<PathBuf, String>,
     /// Why the archive itself cannot be trusted to be complete.
@@ -48,9 +54,9 @@ pub type Progress<'a> = &'a mut dyn FnMut(u64);
 
 /// File names that `test` picks out of a folder.
 pub fn is_candidate(path: &Path) -> bool {
-    const ENDS: [&str; 13] = [
+    const ENDS: [&str; 14] = [
         ".zip", ".tar", ".tgz", ".gz", ".sql", ".7z", ".rar", ".xz", ".txz", ".zst", ".tzst",
-        ".bz2", ".tbz2",
+        ".bz2", ".tbz2", ".tbz",
     ];
     let name = path.to_string_lossy().to_ascii_lowercase();
     ENDS.iter().any(|e| name.ends_with(e))
@@ -60,7 +66,7 @@ pub fn is_candidate(path: &Path) -> bool {
 /// that is not supported; damage is part of the result.
 pub fn read(path: &Path, progress: Progress) -> Result<Archive, String> {
     let describe = |e: io::Error| format!("cannot read {}: {e}", path.display());
-    let mut file = File::open(path).map_err(describe)?;
+    let mut file = read::open_from_drive(path).map_err(describe)?;
     let size = file.metadata().map_err(describe)?.len();
     if size == 0 {
         return Ok(Archive {
@@ -88,29 +94,74 @@ pub fn read(path: &Path, progress: Progress) -> Result<Archive, String> {
     }
     if head.starts_with(&[0x1f, 0x8b]) {
         return Ok(Archive {
-            looked: gzip(file, progress),
+            looked: compressed(MultiGzDecoder::new(file), progress),
             has_checksums: true,
         });
     }
-    if is_named(".gz") || is_named(".tgz") {
+    if head.starts_with(b"BZh") {
+        return Ok(Archive {
+            looked: compressed(MultiBzDecoder::new(file), progress),
+            has_checksums: true,
+        });
+    }
+    if head.starts_with(b"\xfd7zXZ\0") {
+        return Ok(Archive {
+            looked: compressed(XzReader::new(file, true), progress),
+            // the kind of checksum, which may be none
+            has_checksums: head.get(7).is_some_and(|kind| kind & 15 != 0),
+        });
+    }
+    // An empty frame to skip may come first.
+    if head.starts_with(b"\x28\xb5\x2f\xfd") || head.get(1..4) == Some(b"\x2a\x4d\x18") {
+        let mut from = Zstd::new(file);
+        let looked = compressed(&mut from, progress);
+        return Ok(Archive {
+            looked,
+            has_checksums: from.has_checksums,
+        });
+    }
+    if head.starts_with(b"7z\xbc\xaf\x27\x1c") {
+        let (contents, has_checksums) = if sevenz::is_unfinished(&head) {
+            let broken = Some("it was never finished: the program that made it was stopped".into());
+            let contents = Contents {
+                broken,
+                ..Contents::default()
+            };
+            (contents, true)
+        } else {
+            sevenz::files(file, progress).map_err(|e| format!("{}: {e}", path.display()))?
+        };
+        return Ok(Archive {
+            looked: Looked::Files(contents),
+            has_checksums,
+        });
+    }
+    const NAMES: [(&str, &str); 10] = [
+        (".gz", "gzip"),
+        (".tgz", "gzip"),
+        (".bz2", "bzip2"),
+        (".tbz2", "bzip2"),
+        (".tbz", "bzip2"),
+        (".xz", "xz"),
+        (".txz", "xz"),
+        (".zst", "zstd"),
+        (".tzst", "zstd"),
+        (".7z", "7z"),
+    ];
+    if let Some((_, kind)) = NAMES.iter().find(|(end, _)| is_named(end)) {
         return Ok(Archive {
             looked: Looked::Single {
                 size,
-                broken: Some("its name says gzip, but its content does not start like one".into()),
+                broken: Some(format!(
+                    "its name says {kind}, but its content does not start like one"
+                )),
             },
             has_checksums: false,
         });
     }
-    const OTHERS: [(&[u8], &str); 5] = [
-        (b"\xfd7zXZ\0", "xz"),
-        (b"\x28\xb5\x2f\xfd", "zstd"),
-        (b"BZh", "bzip2"),
-        (b"7z\xbc\xaf\x27\x1c", "7-Zip"),
-        (b"Rar!\x1a\x07", "RAR"),
-    ];
-    if let Some((_, name)) = OTHERS.iter().find(|(magic, _)| head.starts_with(magic)) {
+    if head.starts_with(b"Rar!\x1a\x07") {
         return Err(format!(
-            "{}: verify-backup cannot look into {name}; unpack it and compare the folder",
+            "{}: verify-backup cannot look into RAR; unpack it and compare the folder",
             path.display()
         ));
     }
@@ -120,7 +171,7 @@ pub fn read(path: &Path, progress: Progress) -> Result<Archive, String> {
         single(file, progress)
     } else {
         return Err(format!(
-            "{} is neither a folder nor a zip, tar or gzip file",
+            "{} is neither a folder nor an archive that verify-backup knows",
             path.display()
         ));
     };
@@ -176,10 +227,10 @@ fn dump_end(head: &[u8]) -> Option<&'static str> {
 }
 
 /// Everything in a stream, with enough of its start and end to judge a dump.
-struct Streamed {
-    size: u64,
-    hash: blake3::Hash,
-    head: Vec<u8>,
+pub(crate) struct Streamed {
+    pub size: u64,
+    pub hash: blake3::Hash,
+    pub head: Vec<u8>,
     tail: Vec<u8>,
 }
 
@@ -193,7 +244,7 @@ impl Streamed {
 }
 
 /// Reads a stream to its end. On an error also says how far it got.
-fn stream(
+pub(crate) fn stream(
     mut from: impl Read,
     done: &mut u64,
     progress: &mut dyn FnMut(u64),
@@ -229,7 +280,7 @@ fn stream(
     })
 }
 
-fn damage(e: &io::Error) -> String {
+pub(crate) fn damage(e: &io::Error) -> String {
     if e.kind() == io::ErrorKind::UnexpectedEof {
         "it is cut off".into()
     } else {
@@ -254,8 +305,8 @@ fn single(from: impl Read, progress: Progress) -> Looked {
     }
 }
 
-fn gzip(from: impl Read, progress: Progress) -> Looked {
-    let mut inner = MultiGzDecoder::new(from);
+/// `inner` gives what was compressed: a tar, a database dump or any other file.
+fn compressed(mut inner: impl Read, progress: Progress) -> Looked {
     // Look at the first block, then put it back in front.
     let mut head = Vec::new();
     if let Err(e) = (&mut inner).take(BLOCK).read_to_end(&mut head) {
@@ -274,7 +325,7 @@ fn gzip(from: impl Read, progress: Progress) -> Looked {
 }
 
 /// The path without `/` or `C:` in front and without `.`. None when it has `..` in it.
-fn plain(path: &Path) -> Option<PathBuf> {
+pub(crate) fn plain(path: &Path) -> Option<PathBuf> {
     let mut out = PathBuf::new();
     for part in path.components() {
         match part {
@@ -288,14 +339,14 @@ fn plain(path: &Path) -> Option<PathBuf> {
 
 impl Contents {
     /// Later entries replace earlier ones of the same name, as unpacking would.
-    fn forget(&mut self, path: &Path) {
+    pub(crate) fn forget(&mut self, path: &Path) {
         self.files.remove(path);
         self.links.remove(path);
         self.blocked.remove(path);
         self.unfinished.remove(path);
     }
 
-    fn add(&mut self, path: PathBuf, modified: i64, s: &Streamed) {
+    pub(crate) fn add(&mut self, path: PathBuf, modified: i64, s: &Streamed) {
         if let Some(why) = s.dump_problem() {
             self.unfinished.insert(path.clone(), why);
         }
@@ -477,6 +528,12 @@ fn zip_date<R: Read>(file: &zip::read::ZipFile<R>) -> i64 {
     read().unwrap_or(0)
 }
 
+/// And not a kind of zip that cannot be read here.
+fn is_damage(e: &zip::result::ZipError) -> bool {
+    use zip::result::ZipError::{InvalidArchive, Io};
+    matches!(e, InvalidArchive(_) | Io(_))
+}
+
 fn zip_files(from: impl Read + Seek, progress: Progress) -> Contents {
     let mut c = Contents::default();
     let mut archive = match zip::ZipArchive::new(from) {
@@ -499,6 +556,7 @@ fn zip_files(from: impl Read + Seek, progress: Progress) -> Contents {
                 ),
             },
             Err(e) => {
+                c.has_damage |= is_damage(&e);
                 c.blocked
                     .insert(format!("entry {}", i + 1).into(), e.to_string());
                 continue;
@@ -523,6 +581,7 @@ fn zip_files(from: impl Read + Seek, progress: Progress) -> Contents {
         let mut file = match archive.by_index(i) {
             Ok(f) => f,
             Err(e) => {
+                c.has_damage |= is_damage(&e);
                 c.blocked.insert(path, e.to_string());
                 continue;
             }
@@ -542,9 +601,11 @@ fn zip_files(from: impl Read + Seek, progress: Progress) -> Contents {
             Ok(s) if s.size == size => c.add(path, modified, &s),
             Ok(s) => {
                 let why = format!("it should have {size} bytes and has {}", s.size);
+                c.has_damage = true;
                 c.blocked.insert(path, why);
             }
             Err((_, e)) => {
+                c.has_damage = true;
                 c.blocked.insert(path, damage(&e));
             }
         }
@@ -599,6 +660,7 @@ pub fn inside(contents: Contents, folder: &Path) -> (Contents, u64) {
         files,
         links: cut(contents.links, folder),
         blocked: cut(contents.blocked, folder),
+        has_damage: contents.has_damage,
         unfinished: cut(contents.unfinished, folder),
         broken: contents.broken,
     };
